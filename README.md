@@ -5,7 +5,7 @@
 Домашняя видеотека с плеером в браузере. Начните фильм на телефоне, отправьте его на телевизор с той же секунды и используйте телефон как пульт. Для просмотра с друзьями откройте комнату с общим плеером и чатом.
 
 [![Последний коммит](https://img.shields.io/github/last-commit/XRS0/Evd?style=flat-square&labelColor=102042&color=2855D5)](https://github.com/XRS0/Evd/commits/main/)
-[![Коммиты за месяц](https://img.shields.io/github/commit-activity/m/XRS0/Evd?style=flat-square&label=commits&labelColor=102042&color=2855D5)](https://github.com/XRS0/Evd/pulse)
+[![Версия](https://img.shields.io/github/v/tag/XRS0/Evd?style=flat-square&label=version&labelColor=102042&color=2855D5)](https://github.com/XRS0/Evd/tags)
 [![Языки](https://img.shields.io/github/languages/count/XRS0/Evd?style=flat-square&labelColor=102042&color=2855D5)](https://github.com/XRS0/Evd#как-устроен-evd)
 [![Размер репозитория](https://img.shields.io/github/repo-size/XRS0/Evd?style=flat-square&labelColor=102042&color=2855D5)](https://github.com/XRS0/Evd)
 
