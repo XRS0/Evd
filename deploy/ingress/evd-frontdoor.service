@@ -1,0 +1,14 @@
+[Unit]
+Description=Block direct IPv4 access to the EVD frontend published port
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# shortcut: guard the existing public IPv4 publication; remove after frontend is recreated with loopback binding
+ExecStart=/bin/sh -c '/usr/sbin/iptables -w -C DOCKER-USER -p tcp -m conntrack --ctstate NEW --ctorigdstport 3000 -m comment --comment evd-frontdoor -j DROP || /usr/sbin/iptables -w -I DOCKER-USER 1 -p tcp -m conntrack --ctstate NEW --ctorigdstport 3000 -m comment --comment evd-frontdoor -j DROP'
+ExecStop=/bin/sh -c 'if /usr/sbin/iptables -w -C DOCKER-USER -p tcp -m conntrack --ctstate NEW --ctorigdstport 3000 -m comment --comment evd-frontdoor -j DROP; then /usr/sbin/iptables -w -D DOCKER-USER -p tcp -m conntrack --ctstate NEW --ctorigdstport 3000 -m comment --comment evd-frontdoor -j DROP; fi'
+
+[Install]
+WantedBy=docker.service

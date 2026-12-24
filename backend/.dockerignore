@@ -1,0 +1,9 @@
+data/
+product/
+videos/
+hls/
+mp4/
+server
+.env*
+*.log
+.DS_Store

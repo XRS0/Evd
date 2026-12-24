@@ -1,5 +1,12 @@
 package torrent
 
+import "errors"
+
+var (
+	ErrInvalidSelection = errors.New("invalid torrent file selection")
+	ErrTorrentNotFound  = errors.New("torrent not found")
+)
+
 // File describes a media file inside torrent payload.
 type File struct {
 	Index          int    `json:"index"`
@@ -7,6 +14,7 @@ type File struct {
 	Path           string `json:"path"`
 	Size           int64  `json:"size"`
 	BytesCompleted int64  `json:"bytesCompleted"`
+	Wanted         bool   `json:"wanted"`
 	Progress       int    `json:"progress"`
 	Streamable     bool   `json:"streamable"`
 }

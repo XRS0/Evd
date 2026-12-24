@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -15,8 +16,12 @@ import (
 )
 
 const (
-	HLSMarkerFile = ".transcoded"
-	MP4MarkerFile = ".mp4transcoded"
+	HLSMarkerFile       = ".transcoded"
+	MP4MarkerFile       = ".mp4transcoded"
+	browserScaleVideo   = "scale=w=min(1920\\,iw):h=min(1080\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2"
+	fastMP4ScaleVideo   = "scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2"
+	mp4TranscodePreset  = "ultrafast"
+	mp4TranscodeQuality = "23"
 )
 
 // Converter wraps ffmpeg/ffprobe calls.
@@ -41,6 +46,11 @@ func (c *Converter) MP4MarkerVersion() string {
 	return c.MP4Version
 }
 
+// MP4Compatible reports whether the first video and audio tracks are safe for broad browser playback.
+func (c *Converter) MP4Compatible(ctx context.Context, inputPath string) (bool, error) {
+	return probeMP4Compatibility(ctx, inputPath)
+}
+
 // ConvertHLS converts a source media file into HLS playlist and segments.
 func (c *Converter) ConvertHLS(ctx context.Context, inputPath, outputDir, playlistPath string) error {
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -56,6 +66,8 @@ func (c *Converter) ConvertHLS(ctx context.Context, inputPath, outputDir, playli
 		"-c:v", "libx264",
 		"-preset", "veryfast",
 		"-crf", "20",
+		"-vf", browserScaleVideo,
+		"-pix_fmt", "yuv420p",
 		"-g", fmt.Sprintf("%d", gop),
 		"-keyint_min", fmt.Sprintf("%d", gop),
 		"-sc_threshold", "0",
@@ -98,7 +110,8 @@ func (c *Converter) ConvertHLSFollow(ctx context.Context, inputPath, outputDir, 
 		"-c:v", "libx264",
 		"-preset", "veryfast",
 		"-crf", "20",
-		"-g", fmt.Sprintf("%d", gop),
+		"-vf", browserScaleVideo,
+		"-pix_fmt", "yuv420p",
 		"-keyint_min", fmt.Sprintf("%d", gop),
 		"-sc_threshold", "0",
 		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", c.HLSSegmentSeconds),
@@ -125,15 +138,16 @@ func (c *Converter) ConvertMP4(ctx context.Context, inputPath, outputPath string
 		return err
 	}
 
-	codec, _ := probeVideoCodec(ctx, inputPath)
-	transcodeVideo := codec == "" || codec != "h264"
+	videoCompatible, _ := probeVideoCompatibility(ctx, inputPath)
+	transcodeVideo := !videoCompatible
 
 	tmpPath := outputPath + ".tmp.mp4"
 	_ = os.Remove(tmpPath)
 
 	args := []string{"-y", "-i", inputPath, "-sn", "-map", "0:v:0?", "-map", "0:a:0?"}
 	if transcodeVideo {
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20")
+		args = append(args, "-c:v", "libx264", "-preset", mp4TranscodePreset, "-crf", mp4TranscodeQuality,
+			"-vf", fastMP4ScaleVideo, "-pix_fmt", "yuv420p")
 	} else {
 		args = append(args, "-c:v", "copy")
 	}
@@ -160,8 +174,7 @@ func (c *Converter) ConvertMP4(ctx context.Context, inputPath, outputPath string
 // ConvertMP4WithProgress converts media into MP4 and reports conversion percentage.
 func (c *Converter) ConvertMP4WithProgress(ctx context.Context, inputPath, outputPath string, onProgress func(int)) error {
 	duration, _ := probeDuration(ctx, inputPath)
-	totalMs := int64(duration * 1000)
-	if totalMs <= 0 {
+	if duration <= 0 {
 		return c.ConvertMP4(ctx, inputPath, outputPath)
 	}
 
@@ -170,15 +183,16 @@ func (c *Converter) ConvertMP4WithProgress(ctx context.Context, inputPath, outpu
 		return err
 	}
 
-	codec, _ := probeVideoCodec(ctx, inputPath)
-	transcodeVideo := codec == "" || codec != "h264"
+	videoCompatible, _ := probeVideoCompatibility(ctx, inputPath)
+	transcodeVideo := !videoCompatible
 
 	tmpPath := outputPath + ".tmp.mp4"
 	_ = os.Remove(tmpPath)
 
 	args := []string{"-y", "-i", inputPath, "-sn", "-map", "0:v:0?", "-map", "0:a:0?", "-progress", "pipe:1", "-nostats"}
 	if transcodeVideo {
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20")
+		args = append(args, "-c:v", "libx264", "-preset", mp4TranscodePreset, "-crf", mp4TranscodeQuality,
+			"-vf", fastMP4ScaleVideo, "-pix_fmt", "yuv420p")
 	} else {
 		args = append(args, "-c:v", "copy")
 	}
@@ -218,15 +232,14 @@ func (c *Converter) ConvertMP4WithProgress(ctx context.Context, inputPath, outpu
 		}
 		key := parts[0]
 		value := parts[1]
-		if key == "out_time_ms" {
-			ms, err := strconv.ParseInt(value, 10, 64)
+		if key == "out_time_us" || key == "out_time_ms" {
+			// Despite its legacy name, FFmpeg also reports out_time_ms in
+			// microseconds. Prefer out_time_us when present, but accept both.
+			us, err := strconv.ParseInt(value, 10, 64)
 			if err != nil {
 				continue
 			}
-			percent := int(float64(ms) / float64(totalMs) * 100)
-			if percent > 99 {
-				percent = 99
-			}
+			percent := mp4ProgressPercent(us, duration)
 			if percent > lastProgress {
 				lastProgress = percent
 				if onProgress != nil {
@@ -249,10 +262,21 @@ func (c *Converter) ConvertMP4WithProgress(ctx context.Context, inputPath, outpu
 	return os.Rename(tmpPath, outputPath)
 }
 
+func mp4ProgressPercent(outTimeUs int64, durationSeconds float64) int {
+	if outTimeUs <= 0 || durationSeconds <= 0 {
+		return 0
+	}
+	elapsedSeconds := float64(outTimeUs) / 1_000_000
+	if elapsedSeconds >= durationSeconds {
+		return 99
+	}
+	return int(elapsedSeconds / durationSeconds * 100)
+}
+
 // StreamMP4 writes fragmented MP4 stream to out.
 func (c *Converter) StreamMP4(ctx context.Context, inputPath string, out io.Writer, follow bool, idleTimeout time.Duration) error {
-	codec, _ := probeVideoCodec(ctx, inputPath)
-	transcodeVideo := codec == "" || codec != "h264"
+	videoCompatible, _ := probeVideoCompatibility(ctx, inputPath)
+	transcodeVideo := !videoCompatible
 
 	args := []string{"-fflags", "+genpts", "-sn", "-map", "0:v:0?", "-map", "0:a:0?"}
 	if follow {
@@ -262,7 +286,8 @@ func (c *Converter) StreamMP4(ctx context.Context, inputPath string, out io.Writ
 	}
 
 	if transcodeVideo {
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p")
+		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+			"-vf", browserScaleVideo, "-pix_fmt", "yuv420p")
 	} else {
 		args = append(args, "-c:v", "copy")
 	}
@@ -289,20 +314,66 @@ func (c *Converter) StreamMP4(ctx context.Context, inputPath string, out io.Writ
 	return runWithOutput(ctx, out, "ffmpeg", args...)
 }
 
-func probeVideoCodec(ctx context.Context, inputPath string) (string, error) {
+type mediaProbe struct {
+	Streams []struct {
+		CodecName string `json:"codec_name"`
+		CodecType string `json:"codec_type"`
+		PixelFmt  string `json:"pix_fmt"`
+	} `json:"streams"`
+}
+
+func probeMedia(ctx context.Context, inputPath string) (mediaProbe, error) {
 	args := []string{
 		"-v", "error",
-		"-select_streams", "v:0",
-		"-show_entries", "stream=codec_name",
-		"-of", "default=nokey=1:noprint_wrappers=1",
+		"-show_entries", "stream=codec_name,codec_type,pix_fmt",
+		"-of", "json",
 		inputPath,
 	}
-	cmd := exec.CommandContext(ctx, "ffprobe", args...)
-	out, err := cmd.Output()
+	out, err := exec.CommandContext(ctx, "ffprobe", args...).Output()
 	if err != nil {
-		return "", err
+		return mediaProbe{}, err
 	}
-	return strings.TrimSpace(string(out)), nil
+	var probe mediaProbe
+	if err := json.Unmarshal(out, &probe); err != nil {
+		return mediaProbe{}, err
+	}
+	return probe, nil
+}
+
+func probeVideoCompatibility(ctx context.Context, inputPath string) (bool, error) {
+	probe, err := probeMedia(ctx, inputPath)
+	if err != nil {
+		return false, err
+	}
+	for _, stream := range probe.Streams {
+		if stream.CodecType == "video" {
+			return stream.CodecName == "h264" && stream.PixelFmt == "yuv420p", nil
+		}
+	}
+	return false, nil
+}
+
+func probeMP4Compatibility(ctx context.Context, inputPath string) (bool, error) {
+	probe, err := probeMedia(ctx, inputPath)
+	if err != nil {
+		return false, err
+	}
+
+	videoFound := false
+	videoCompatible := false
+	audioFound := false
+	audioCompatible := true
+	for _, stream := range probe.Streams {
+		switch {
+		case stream.CodecType == "video" && !videoFound:
+			videoFound = true
+			videoCompatible = stream.CodecName == "h264" && stream.PixelFmt == "yuv420p"
+		case stream.CodecType == "audio" && !audioFound:
+			audioFound = true
+			audioCompatible = stream.CodecName == "aac"
+		}
+	}
+	return videoFound && videoCompatible && audioCompatible, nil
 }
 
 func probeDuration(ctx context.Context, inputPath string) (float64, error) {

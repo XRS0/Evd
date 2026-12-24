@@ -1,0 +1,16 @@
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o product-server ./cmd/product-server
+
+FROM alpine:3.23
+RUN apk add --no-cache ffmpeg
+WORKDIR /app
+COPY --from=builder /app/product-server .
+RUN mkdir -p videos hls mp4 product downloads
+ENV PRODUCT_ADDR=:8082 PRODUCT_DIR=/app/product
+EXPOSE 8082
+CMD ["./product-server"]
