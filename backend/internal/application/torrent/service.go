@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"sort"
 	"strings"
 
 	"evd/internal/domain/torrent"
@@ -27,9 +28,19 @@ func (s *Service) Enabled() bool {
 	return s.gateway.Enabled()
 }
 
-// List returns torrents visible in backend.
+// List returns torrents newest-first, with a stable ID tie-breaker.
 func (s *Service) List() ([]torrent.Info, error) {
-	return s.gateway.List()
+	items, err := s.gateway.List()
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].AddedDate == items[j].AddedDate {
+			return items[i].ID > items[j].ID
+		}
+		return items[i].AddedDate > items[j].AddedDate
+	})
+	return items, nil
 }
 
 // AddTorrent validates and submits torrent metadata.
@@ -71,6 +82,46 @@ func (s *Service) Stop(id int) error {
 		return errors.New("invalid torrent id")
 	}
 	return s.gateway.Stop(id)
+}
+
+// Remove removes a torrent from the engine without deleting its downloaded files.
+func (s *Service) Remove(id int) error {
+	if !s.Enabled() {
+		return errors.New("Transmission is not configured")
+	}
+	if id <= 0 {
+		return errors.New("invalid torrent id")
+	}
+	return s.gateway.Remove(id)
+}
+
+// SelectFile makes one torrent file the only active download and starts it.
+func (s *Service) SelectFile(id, fileIndex int) error {
+	if !s.Enabled() {
+		return errors.New("Transmission is not configured")
+	}
+	if id <= 0 || fileIndex < 0 {
+		return errors.New("invalid torrent or file index")
+	}
+	return s.gateway.SelectFile(id, fileIndex)
+}
+
+// SelectFiles replaces the whole selection in one operation, including for a single video.
+func (s *Service) SelectFiles(id int, fileIndexes []int) error {
+	if !s.Enabled() {
+		return errors.New("Transmission is not configured")
+	}
+	if id <= 0 || len(fileIndexes) == 0 {
+		return torrent.ErrInvalidSelection
+	}
+	seen := make(map[int]bool, len(fileIndexes))
+	for _, index := range fileIndexes {
+		if index < 0 || seen[index] {
+			return torrent.ErrInvalidSelection
+		}
+		seen[index] = true
+	}
+	return s.gateway.SelectFiles(id, fileIndexes)
 }
 
 // EnableStreaming enables sequential download for faster preview playback.

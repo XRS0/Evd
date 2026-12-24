@@ -1,25 +1,14 @@
-FROM golang:1.21-alpine AS builder
-
+FROM golang:1.25-alpine AS builder
 WORKDIR /app
-
-RUN apk add --no-cache git
-
-COPY go.mod ./
+COPY go.mod go.sum ./
 RUN go mod download
-
 COPY . .
-RUN go mod tidy && CGO_ENABLED=0 go build -o server ./cmd/server
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o server ./cmd/server
 
-FROM alpine:latest
-
+FROM alpine:3.23
 RUN apk add --no-cache ffmpeg
-
 WORKDIR /app
-
 COPY --from=builder /app/server .
-
 RUN mkdir -p videos hls mp4
-
 EXPOSE 8080
-
 CMD ["./server"]

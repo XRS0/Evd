@@ -27,6 +27,7 @@ func streamFile(w http.ResponseWriter, r *http.Request, fullPath, contentType st
 	fileSize := info.Size()
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	rangeHeader := r.Header.Get("Range")
 	if rangeHeader == "" {

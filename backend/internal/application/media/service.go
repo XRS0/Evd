@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -31,6 +32,7 @@ const (
 type Service struct {
 	store     VideoRepository
 	converter Converter
+	downloads DownloadTracker
 	logger    *log.Logger
 	jobs      *jobRegistry
 
@@ -43,11 +45,12 @@ type Service struct {
 	prewarmMu       sync.Mutex
 }
 
-// NewService creates a media use-case service with injected ports.
-func NewService(store VideoRepository, converter Converter, logger *log.Logger) *Service {
+// NewService creates a media service with injected storage, conversion, and download state.
+func NewService(store VideoRepository, converter Converter, downloads DownloadTracker, logger *log.Logger) *Service {
 	return &Service{
 		store:     store,
 		converter: converter,
+		downloads: downloads,
 		logger:    logger,
 		jobs:      newJobRegistry(),
 		mp4Slots:  make(chan struct{}, defaultMP4Concurrency),
@@ -64,9 +67,19 @@ type prewarmObservation struct {
 	firstSeen  time.Time
 }
 
-// ListVideos returns discoverable media files from the library.
+// ListVideos returns complete videos while hiding unfinished torrent payloads.
 func (s *Service) ListVideos() ([]media.Video, error) {
-	return s.store.ListVideos()
+	videos, err := s.store.ListVideos()
+	if err != nil || s.downloads == nil {
+		return videos, err
+	}
+
+	incomplete, err := s.downloads.IncompleteVideoPaths()
+	if err != nil {
+		s.logger.Printf("torrent completion lookup failed: %v", err)
+		return videos, nil
+	}
+	return excludeVideoPaths(videos, incomplete), nil
 }
 
 // DeleteVideo removes a source file from the library and clears derived artifacts.
@@ -139,6 +152,15 @@ func (s *Service) enqueuePrewarmCandidates() {
 		return
 	}
 
+	if s.downloads != nil {
+		blocked, err := s.downloads.PrewarmBlockedVideoPaths()
+		if err != nil {
+			s.logger.Printf("MP4 prewarm eligibility lookup failed: %v", err)
+			return
+		}
+		videos = excludeVideoPaths(videos, blocked)
+	}
+
 	now := time.Now()
 	seen := make(map[string]struct{}, len(videos))
 
@@ -170,6 +192,20 @@ func (s *Service) enqueuePrewarmCandidates() {
 	}
 
 	s.gcPrewarmObservations(seen)
+}
+
+func excludeVideoPaths(videos []media.Video, excluded map[string]struct{}) []media.Video {
+	if len(excluded) == 0 {
+		return videos
+	}
+
+	filtered := make([]media.Video, 0, len(videos))
+	for _, video := range videos {
+		if _, blocked := excluded[video.Path]; !blocked {
+			filtered = append(filtered, video)
+		}
+	}
+	return filtered
 }
 
 func (s *Service) observeStability(relPath string, size int64, modifiedAt time.Time, now time.Time) (prewarmObservation, bool) {
@@ -316,16 +352,12 @@ func (s *Service) HLSStatus(rawPath string) (media.JobStatus, error) {
 	return media.JobStatus{State: media.StateIdle, URL: url, Segments: segments, Ready: false}, nil
 }
 
-// StartMP4 ensures MP4 conversion is scheduled for a non-mp4 source file.
+// StartMP4 returns a direct source when it is browser compatible, otherwise it
+// schedules creation of a seekable H.264/AAC MP4.
 func (s *Service) StartMP4(ctx context.Context, rawPath string) (media.JobStatus, error) {
 	rel, full, err := s.store.ResolveVideoPath(rawPath)
 	if err != nil {
 		return media.JobStatus{}, err
-	}
-
-	ext := strings.ToLower(filepath.Ext(rel))
-	if ext == ".mp4" {
-		return media.JobStatus{}, errors.New("unsupported file type")
 	}
 
 	outputDir, outputPath, url := s.store.MP4Paths(rel)
@@ -339,6 +371,12 @@ func (s *Service) StartMP4(ctx context.Context, rawPath string) (media.JobStatus
 
 	if ready {
 		return media.JobStatus{State: media.StateReady, Ready: true, URL: url}, nil
+	}
+
+	if direct, ok, err := s.directMP4Status(ctx, rel, full); err != nil {
+		return media.JobStatus{}, err
+	} else if ok {
+		return direct, nil
 	}
 
 	if err := s.prepareMP4Output(outputDir, outputPath); err != nil {
@@ -370,8 +408,8 @@ func (s *Service) StartMP4(ctx context.Context, rawPath string) (media.JobStatus
 }
 
 // MP4Status returns MP4 conversion state and readiness.
-func (s *Service) MP4Status(rawPath string) (media.JobStatus, error) {
-	rel, _, err := s.store.ResolveVideoPath(rawPath)
+func (s *Service) MP4Status(ctx context.Context, rawPath string) (media.JobStatus, error) {
+	rel, full, err := s.store.ResolveVideoPath(rawPath)
 	if err != nil {
 		return media.JobStatus{}, err
 	}
@@ -391,8 +429,27 @@ func (s *Service) MP4Status(rawPath string) (media.JobStatus, error) {
 	if ready {
 		return media.JobStatus{State: media.StateReady, Ready: true, URL: url, Progress: 100}, nil
 	}
+	if direct, ok, err := s.directMP4Status(ctx, rel, full); err != nil {
+		return media.JobStatus{}, err
+	} else if ok {
+		return direct, nil
+	}
 
 	return media.JobStatus{State: media.StateIdle, URL: url, Ready: false, Progress: progress}, nil
+}
+
+func (s *Service) directMP4Status(ctx context.Context, rel, full string) (media.JobStatus, bool, error) {
+	if strings.ToLower(filepath.Ext(rel)) != ".mp4" {
+		return media.JobStatus{}, false, nil
+	}
+	compatible, err := s.converter.MP4Compatible(ctx, full)
+	if err != nil {
+		return media.JobStatus{}, false, fmt.Errorf("inspect MP4 compatibility: %w", err)
+	}
+	if !compatible {
+		return media.JobStatus{}, false, nil
+	}
+	return media.JobStatus{State: media.StateReady, Ready: true, Direct: true, Progress: 100}, true, nil
 }
 
 // MP4Processing reports whether MP4 conversion is currently running.

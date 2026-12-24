@@ -9,6 +9,9 @@ type Gateway interface {
 	AddTorrent(metainfo, displayName string) error
 	Start(id int) error
 	Stop(id int) error
+	Remove(id int) error
+	SelectFile(id, fileIndex int) error
+	SelectFiles(id int, fileIndexes []int) error
 	SetSequentialDownload(id int, enabled bool) error
 	SetStreamingFocus(id, fileIndex int, positionRatio float64) error
 }

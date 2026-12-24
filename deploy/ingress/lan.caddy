@@ -1,0 +1,16 @@
+{
+    admin off
+    auto_https off
+    servers {
+        protocols h1 h2
+    }
+}
+
+https://:8445 {
+    tls /cert/server.crt /cert/server.key
+    @outside not remote_ip private_ranges
+    respond @outside 403
+    reverse_proxy frontend:80 {
+        header_down Set-Cookie "^(.+)$" "$1; Secure"
+    }
+}

@@ -1,17 +1,41 @@
-<!DOCTYPE html>
-<html lang="en">
-
-<head>
-	<meta charset="UTF-8" />
-	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-	<link rel="icon" type="image/png" href="./images/img.png" />
-	<link rel="shortcut icon" type="image/png" href="./images/img.png" />
-	<title>Video Dock</title>
-</head>
-
-<body>
-	<div id="root"></div>
-	<script type="module" src="/src/main.jsx"></script>
-</body>
-
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0B1018" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="application-name" content="Edge Video Deck" />
+    <meta name="apple-mobile-web-app-title" content="Edge" />
+    <meta name="description" content="Личная видеотека с плеером, загрузками и совместным просмотром." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Edge Video Deck" />
+    <meta property="og:title" content="Edge Video Deck — Ваша видеотека" />
+    <meta property="og:description" content="Личная видеотека с плеером, загрузками и совместным просмотром." />
+    <meta property="og:image" content="/brand/social-card.png?v=edge-20261018" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Edge Video Deck. Your films. Your front row." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Edge Video Deck — Ваша видеотека" />
+    <meta name="twitter:description" content="Your library. One shared screen. Watch your films and bring your friends to movie night." />
+    <meta name="twitter:image" content="/brand/social-card.png?v=edge-20261018" />
+    <link rel="icon" href="/favicon.ico?v=edge-20261018" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" />
+    <link rel="icon" href="/favicon.svg?v=edge-20261018" type="image/svg+xml" sizes="any" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=edge-20261018" sizes="180x180" />
+    <link rel="manifest" href="/site.webmanifest?v=edge-20261018" />
+    <link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <title>Edge Video Deck — Ваша видеотека</title>
+    <script>
+      try {
+        const dark = localStorage.getItem("evd-theme") !== "light";
+        document.documentElement.classList.toggle("dark", dark);
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#0B1018" : "#F3F5F8";
+      } catch { document.documentElement.classList.add("dark"); }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>

@@ -18,6 +18,7 @@ import (
 
 	authapp "evd/internal/application/auth"
 	watchpartyapp "evd/internal/application/watchparty"
+	youtubeapp "evd/internal/application/youtube"
 	mediadomain "evd/internal/domain/media"
 	torrentdomain "evd/internal/domain/torrent"
 	"github.com/gorilla/mux"
@@ -29,18 +30,28 @@ type mediaUseCases interface {
 	StartHLS(ctx context.Context, rawPath string, follow bool) (mediadomain.JobStatus, error)
 	HLSStatus(rawPath string) (mediadomain.JobStatus, error)
 	StartMP4(ctx context.Context, rawPath string) (mediadomain.JobStatus, error)
-	MP4Status(rawPath string) (mediadomain.JobStatus, error)
+	MP4Status(ctx context.Context, rawPath string) (mediadomain.JobStatus, error)
 	StreamMP4(ctx context.Context, rawPath string, follow bool, out io.Writer) error
 }
 
 type torrentUseCases interface {
-	Enabled() bool
+	torrentFileSelector
 	List() ([]torrentdomain.Info, error)
 	AddTorrent(r io.Reader, displayName string) error
 	Start(id int) error
 	Stop(id int) error
+	Remove(id int) error
 	EnableStreaming(id int) error
+	SelectFile(id, fileIndex int) error
 	SetStreamingFocus(id, fileIndex int, currentTime, duration float64) error
+}
+
+type youtubeUseCases interface {
+	Start(rawURL string) (youtubeapp.Job, error)
+	Get(id string) (youtubeapp.Job, error)
+	GetProxy(ctx context.Context) (youtubeapp.ProxySettings, error)
+	CheckProxy(ctx context.Context, port int) (youtubeapp.ProxySettings, error)
+	SetProxy(ctx context.Context, port int) (youtubeapp.ProxySettings, error)
 }
 
 type mediaPathStore interface {
@@ -52,7 +63,6 @@ type mediaPathStore interface {
 type authUseCases interface {
 	Register(username, password string) (authapp.User, string, error)
 	Login(username, password string) (authapp.User, string, error)
-	LoginGuest() (authapp.User, string, error)
 	Authenticate(token string) (authapp.User, error)
 	Logout(token string)
 	SessionTTL() time.Duration
@@ -64,12 +74,15 @@ type watchPartyUseCases interface {
 	Subscribe(hubID, userID, username string) (<-chan watchpartyapp.Event, func(), error)
 	Control(hubID, userID, username string, input watchpartyapp.ControlInput) (watchpartyapp.Event, error)
 	Chat(hubID, userID, username, text string) (watchpartyapp.Event, error)
+	Readiness(hubID, userID string, input watchpartyapp.ReadinessInput) error
+	SweepReadiness(hubID string)
 	Ping(clientTimestampMs int64) watchpartyapp.Pong
 }
 
 type Handler struct {
 	media    mediaUseCases
 	torrents torrentUseCases
+	youtube  youtubeUseCases
 	store    mediaPathStore
 	auth     authUseCases
 	watch    watchPartyUseCases
@@ -85,6 +98,7 @@ const userContextKey contextKey = "user"
 func NewHandler(
 	mediaService mediaUseCases,
 	torrentService torrentUseCases,
+	youtubeService youtubeUseCases,
 	store mediaPathStore,
 	authService authUseCases,
 	watchService watchPartyUseCases,
@@ -92,6 +106,7 @@ func NewHandler(
 	return &Handler{
 		media:    mediaService,
 		torrents: torrentService,
+		youtube:  youtubeService,
 		store:    store,
 		auth:     authService,
 		watch:    watchService,
@@ -175,20 +190,6 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// LoginGuest starts an anonymous guest session.
-func (h *Handler) LoginGuest(w http.ResponseWriter, _ *http.Request) {
-	user, sessionToken, err := h.auth.LoginGuest()
-	if err != nil {
-		http.Error(w, "Unable to login as guest", http.StatusInternalServerError)
-		return
-	}
-
-	setSessionCookie(w, sessionToken, h.auth.SessionTTL())
-	writeJSON(w, map[string]interface{}{
-		"user": user,
-	})
-}
-
 // Logout clears the current session.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	sessionToken := sessionTokenFromRequest(r)
@@ -239,6 +240,53 @@ func (h *Handler) ListVideos(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// StartYouTubeDownload validates a URL and starts a background library import.
+func (h *Handler) StartYouTubeDownload(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	job, err := h.youtube.Start(input.URL)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, youtubeapp.ErrInvalidURL):
+			status = http.StatusBadRequest
+		case errors.Is(err, youtubeapp.ErrUnavailable):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, youtubeapp.ErrBusy):
+			status = http.StatusTooManyRequests
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	writeJSON(w, job)
+}
+
+// GetYouTubeDownload returns the latest state of one background import.
+func (h *Handler) GetYouTubeDownload(w http.ResponseWriter, r *http.Request) {
+	job, err := h.youtube.Get(mux.Vars(r)["id"])
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, youtubeapp.ErrNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, youtubeapp.ErrUnavailable):
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, job)
 }
 
 // DeleteVideo handles DELETE /api/videos/{path}.
@@ -293,13 +341,9 @@ func (h *Handler) StreamMP4(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if strings.ToLower(filepath.Ext(rel)) == ".mp4" {
-		http.Error(w, "Unsupported file type", http.StatusBadRequest)
-		return
-	}
 	_, outputPath, _ := h.store.MP4Paths(rel)
-	status, err := h.media.MP4Status(rel)
-	if err != nil || !status.Ready {
+	status, err := h.media.MP4Status(r.Context(), rel)
+	if err != nil || !status.Ready || status.Direct {
 		http.Error(w, "MP4 not ready", http.StatusNotFound)
 		return
 	}
@@ -357,16 +401,20 @@ func (h *Handler) StartMP4(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"status": string(status.State),
-		"url":    status.URL,
+	writeJSON(w, map[string]interface{}{
+		"ready":      status.Ready,
+		"processing": status.Processing,
+		"direct":     status.Direct,
+		"url":        status.URL,
+		"state":      status.State,
+		"error":      status.Error,
+		"progress":   status.Progress,
 	})
 }
 
 // MP4Status handles mp4 conversion status endpoint.
 func (h *Handler) MP4Status(w http.ResponseWriter, r *http.Request) {
-	status, err := h.media.MP4Status(getPathParam(r))
+	status, err := h.media.MP4Status(r.Context(), getPathParam(r))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -377,6 +425,7 @@ func (h *Handler) MP4Status(w http.ResponseWriter, r *http.Request) {
 		"ready":      status.Ready,
 		"processing": status.Processing,
 		"url":        status.URL,
+		"direct":     status.Direct,
 		"state":      status.State,
 		"error":      status.Error,
 		"progress":   status.Progress,
@@ -518,7 +567,7 @@ func (h *Handler) UploadTorrent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": "queued"})
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "awaiting_selection"})
 }
 
 // EnableTorrentStream handles sequential download toggle endpoint.
@@ -552,6 +601,40 @@ func (h *Handler) StartTorrent(w http.ResponseWriter, r *http.Request) {
 // StopTorrent pauses an active torrent or seeding session.
 func (h *Handler) StopTorrent(w http.ResponseWriter, r *http.Request) {
 	h.handleTorrentTransferAction(w, r, h.torrents.Stop)
+}
+
+// RemoveTorrent removes a torrent from the queue without deleting media.
+func (h *Handler) RemoveTorrent(w http.ResponseWriter, r *http.Request) {
+	h.handleTorrentTransferAction(w, r, h.torrents.Remove)
+}
+
+// SelectTorrentFile makes one payload file the torrent's only active download.
+func (h *Handler) SelectTorrentFile(w http.ResponseWriter, r *http.Request) {
+	if !h.torrents.Enabled() {
+		http.Error(w, "Transmission is not configured", http.StatusServiceUnavailable)
+		return
+	}
+
+	var payload torrentFileSelectionRequest
+	if err := decodeJSON(r, &payload); err != nil {
+		http.Error(w, "Invalid payload", http.StatusBadRequest)
+		return
+	}
+	if payload.TorrentID <= 0 || payload.FileIndex < 0 {
+		http.Error(w, "Invalid torrent target", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.torrents.SelectFile(payload.TorrentID, payload.FileIndex); err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, torrentdomain.ErrInvalidSelection) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	writeJSON(w, map[string]string{"status": "downloading"})
 }
 
 // FocusTorrentStream updates torrent download priority near current playback position.
@@ -700,15 +783,19 @@ func (h *Handler) ControlWatchHub(w http.ResponseWriter, r *http.Request) {
 		Playing:         payload.Playing,
 		PlaybackRate:    payload.PlaybackRate,
 		ExpectedVersion: payload.ExpectedVersion,
+		WaitForEveryone: payload.WaitForEveryone,
 	})
 	if err != nil {
 		var versionConflict *watchpartyapp.VersionConflictError
 		switch {
 		case errors.Is(err, watchpartyapp.ErrHubNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, watchpartyapp.ErrForbidden):
+			http.Error(w, err.Error(), http.StatusForbidden)
 		case errors.Is(err, watchpartyapp.ErrInvalidInput):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.As(err, &versionConflict):
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
 			writeJSON(w, map[string]interface{}{
 				"reason":        versionConflict.Error(),
@@ -723,6 +810,35 @@ func (h *Handler) ControlWatchHub(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]interface{}{
 		"event": event,
 	})
+}
+
+// ReportWatchHubReadiness binds disposable reports to a live authenticated viewer.
+func (h *Handler) ReportWatchHubReadiness(w http.ResponseWriter, r *http.Request) {
+	user, ok := requestUser(r)
+	if !ok {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var payload watchpartyapp.ReadinessInput
+	if err := decodeJSON(r, &payload); err != nil {
+		http.Error(w, "Invalid payload", http.StatusBadRequest)
+		return
+	}
+	hubID := strings.TrimSpace(mux.Vars(r)["id"])
+	if err := h.watch.Readiness(hubID, user.ID, payload); err != nil {
+		switch {
+		case errors.Is(err, watchpartyapp.ErrHubNotFound):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, watchpartyapp.ErrForbidden):
+			http.Error(w, err.Error(), http.StatusForbidden)
+		case errors.Is(err, watchpartyapp.ErrInvalidInput):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		default:
+			http.Error(w, "Unable to report readiness", http.StatusInternalServerError)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // PingWatchHub returns a server clock sample for playback time offset estimation.
@@ -790,8 +906,7 @@ func (h *Handler) WatchHubEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer done()
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -801,7 +916,30 @@ func (h *Handler) WatchHubEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	heartbeat := time.NewTicker(20 * time.Second)
+	controller := http.NewResponseController(w)
+	defer controller.SetWriteDeadline(time.Time{})
+	writeEvent := func(name string, payload []byte) error {
+		if err := controller.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return err
+		}
+		if name != "" {
+			if _, err := fmt.Fprintf(w, "event: %s\n", name); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(w, "data: "); err != nil {
+			return err
+		}
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "\n\n"); err != nil {
+			return err
+		}
+		return controller.Flush()
+	}
+
+	heartbeat := time.NewTicker(5 * time.Second)
 	defer heartbeat.Stop()
 
 	for {
@@ -809,10 +947,11 @@ func (h *Handler) WatchHubEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+			h.watch.SweepReadiness(hubID)
+			payload, err := json.Marshal(watchpartyapp.Pong{ServerTimestampMs: time.Now().UnixMilli()})
+			if err != nil || writeEvent("heartbeat", payload) != nil {
 				return
 			}
-			flusher.Flush()
 		case event, open := <-events:
 			if !open {
 				return
@@ -821,16 +960,9 @@ func (h *Handler) WatchHubEvents(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			if _, err := io.WriteString(w, "data: "); err != nil {
+			if err := writeEvent("", payload); err != nil {
 				return
 			}
-			if _, err := w.Write(payload); err != nil {
-				return
-			}
-			if _, err := io.WriteString(w, "\n\n"); err != nil {
-				return
-			}
-			flusher.Flush()
 		}
 	}
 }
@@ -918,6 +1050,7 @@ type watchHubControlRequest struct {
 	Playing         *bool   `json:"playing"`
 	PlaybackRate    float64 `json:"playbackRate"`
 	ExpectedVersion *int64  `json:"expectedVersion"`
+	WaitForEveryone *bool   `json:"waitForEveryone"`
 }
 
 type watchHubChatRequest struct {
@@ -926,6 +1059,11 @@ type watchHubChatRequest struct {
 
 type watchHubPingRequest struct {
 	ClientTimestampMs int64 `json:"clientTimestampMs"`
+}
+
+type torrentFileSelectionRequest struct {
+	TorrentID int `json:"torrentId"`
+	FileIndex int `json:"fileIndex"`
 }
 
 type torrentFocusRequest struct {
