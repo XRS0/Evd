@@ -154,19 +154,18 @@ func (s *Service) Login(username, password string) (User, string, error) {
 	}
 	usernameKey := strings.ToLower(normalized)
 
+	// Account records are immutable. Verifying a password must not block
+	// concurrent playback, thumbnail and room requests.
+	s.mu.RLock()
+	user, exists := s.usersByKey[usernameKey]
+	s.mu.RUnlock()
+	if !exists || !verifyPassword(password, user.PasswordHash) {
+		return User{}, "", ErrInvalidCredentials
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	s.cleanupExpiredSessionsLocked(time.Now())
-
-	user, exists := s.usersByKey[usernameKey]
-	if !exists {
-		return User{}, "", ErrInvalidCredentials
-	}
-	if !verifyPassword(password, user.PasswordHash) {
-		return User{}, "", ErrInvalidCredentials
-	}
-
 	publicUser := user.toPublic()
 	token, err := s.createSessionLocked(publicUser)
 	if err != nil {
@@ -176,32 +175,6 @@ func (s *Service) Login(username, password string) (User, string, error) {
 	return publicUser, token, nil
 }
 
-// LoginGuest creates an anonymous guest session without user registration.
-func (s *Service) LoginGuest() (User, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.cleanupExpiredSessionsLocked(time.Now())
-
-	guestID, err := randomToken(userIDBytes)
-	if err != nil {
-		return User{}, "", err
-	}
-
-	guestUser := User{
-		ID:        "guest_" + guestID,
-		Username:  "guest",
-		CreatedAt: time.Now().UnixMilli(),
-	}
-
-	token, err := s.createSessionLocked(guestUser)
-	if err != nil {
-		return User{}, "", err
-	}
-
-	return guestUser, token, nil
-}
-
 // Authenticate resolves a session token into a user.
 func (s *Service) Authenticate(token string) (User, error) {
 	token = strings.TrimSpace(token)
@@ -209,23 +182,19 @@ func (s *Service) Authenticate(token string) (User, error) {
 		return User{}, ErrUnauthorized
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now()
-	s.cleanupExpiredSessionsLocked(now)
-
+	// Login and registration sweep the full table. On the request path
+	// only the current session can require cleanup.
+	s.mu.RLock()
 	record, exists := s.sessions[token]
-	if !exists || now.After(record.ExpiresAt) {
-		delete(s.sessions, token)
+	_, registered := s.usersByID[record.User.ID]
+	s.mu.RUnlock()
+	if !exists {
 		return User{}, ErrUnauthorized
 	}
-
-	if record.User.ID == "" {
-		delete(s.sessions, token)
+	if !registered || !time.Now().Before(record.ExpiresAt) {
+		s.Logout(token)
 		return User{}, ErrUnauthorized
 	}
-
 	return record.User, nil
 }
 

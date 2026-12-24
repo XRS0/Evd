@@ -64,6 +64,7 @@ func (c *Client) List() ([]torrent.Info, error) {
 			"addedDate",
 			"isFinished",
 			"files",
+			"fileStats",
 		},
 	})
 	if err != nil {
@@ -88,6 +89,9 @@ func (c *Client) List() ([]torrent.Info, error) {
 				Length         int64  `json:"length"`
 				Name           string `json:"name"`
 			} `json:"files"`
+			FileStats []struct {
+				Wanted bool `json:"wanted"`
+			} `json:"fileStats"`
 		} `json:"torrents"`
 	}
 	if err := json.Unmarshal(resp.Arguments, &args); err != nil {
@@ -114,14 +118,20 @@ func (c *Client) List() ([]torrent.Info, error) {
 			if f.Length > 0 {
 				fileProgress = int(float64(f.BytesCompleted)/float64(f.Length)*100 + 0.5)
 			}
+			wanted := true
+			if idx < len(t.FileStats) {
+				wanted = t.FileStats[idx].Wanted
+			}
+			streamable := f.BytesCompleted > 0 && c.store != nil && c.store.FileExists(rel)
 			files = append(files, torrent.File{
 				Index:          idx,
 				Name:           f.Name,
 				Path:           rel,
 				Size:           f.Length,
 				BytesCompleted: f.BytesCompleted,
+				Wanted:         wanted,
 				Progress:       fileProgress,
-				Streamable:     f.BytesCompleted > 0 && c.store.FileExists(rel),
+				Streamable:     streamable,
 			})
 		}
 		items = append(items, torrent.Info{
@@ -144,31 +154,53 @@ func (c *Client) List() ([]torrent.Info, error) {
 	return items, nil
 }
 
-// AddTorrent adds torrent metadata to Transmission.
+// AddTorrent adds torrent metadata paused with every payload file deselected.
 func (c *Client) AddTorrent(metainfo, displayName string) error {
 	resp, err := c.request("torrent-add", map[string]interface{}{
 		"metainfo":     metainfo,
 		"download-dir": c.DownloadDir,
-		"paused":       false,
+		"paused":       true,
 	})
 	if err != nil {
 		return err
 	}
 
-	if c.store == nil || strings.TrimSpace(displayName) == "" {
-		return nil
-	}
-
 	var args struct {
 		TorrentAdded struct {
+			ID         int    `json:"id"`
 			HashString string `json:"hashString"`
 		} `json:"torrent-added"`
 		TorrentDuplicate struct {
+			ID         int    `json:"id"`
 			HashString string `json:"hashString"`
 		} `json:"torrent-duplicate"`
 	}
 	if err := json.Unmarshal(resp.Arguments, &args); err != nil {
 		return err
+	}
+
+	if args.TorrentAdded.ID > 0 {
+		files, err := c.fetchFiles(args.TorrentAdded.ID)
+		if err != nil {
+			return err
+		}
+		if len(files) > 0 {
+			indexes := make([]int, len(files))
+			for index := range files {
+				indexes[index] = index
+			}
+			if _, err := c.request("torrent-set", map[string]interface{}{
+				"ids":             []int{args.TorrentAdded.ID},
+				"files-unwanted":  indexes,
+				"priority-normal": indexes,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
+	if c.store == nil || strings.TrimSpace(displayName) == "" {
+		return nil
 	}
 
 	hash := strings.TrimSpace(args.TorrentAdded.HashString)
@@ -192,6 +224,144 @@ func (c *Client) Stop(id int) error {
 		"ids": []int{id},
 	})
 	return err
+}
+
+// Remove stops tracking the torrent while preserving all local payload files.
+func (c *Client) Remove(id int) error {
+	_, err := c.request("torrent-remove", map[string]interface{}{
+		"ids":               []int{id},
+		"delete-local-data": false,
+	})
+	return err
+}
+
+// SelectFile makes one file wanted, deselects every sibling, and starts the torrent.
+func (c *Client) SelectFile(id, fileIndex int) error {
+	args, err := c.selectionArgs(id, []int{fileIndex}, false)
+	if err != nil {
+		return err
+	}
+	if _, err := c.request("torrent-set", args); err != nil {
+		return err
+	}
+	if err := c.SetSequentialDownload(id, true); err != nil {
+		return err
+	}
+	return c.Start(id)
+}
+
+// SelectFiles validates the full video selection before changing any priorities.
+func (c *Client) SelectFiles(id int, fileIndexes []int) error {
+	args, err := c.selectionArgs(id, fileIndexes, true)
+	if err != nil {
+		return err
+	}
+	args["sequentialDownload"] = true
+	if _, err := c.request("torrent-set", args); err != nil {
+		return err
+	}
+	return c.Start(id)
+}
+
+func (c *Client) selectionArgs(id int, indexes []int, videosOnly bool) (map[string]interface{}, error) {
+	if id <= 0 || len(indexes) == 0 {
+		return nil, torrent.ErrInvalidSelection
+	}
+	files, err := c.fetchFiles(id)
+	if err != nil {
+		return nil, err
+	}
+	// Use Transmission's original positions, including non-video siblings omitted by List.
+	selected := make([]bool, len(files))
+	for _, index := range indexes {
+		if index < 0 || index >= len(files) || selected[index] {
+			return nil, torrent.ErrInvalidSelection
+		}
+		if videosOnly {
+			if _, err := domainmedia.NormalizeVideoPath(files[index].Name); err != nil {
+				return nil, torrent.ErrInvalidSelection
+			}
+		}
+		selected[index] = true
+	}
+	args := map[string]interface{}{
+		"ids":           []int{id},
+		"files-wanted":  indexes,
+		"priority-high": indexes,
+	}
+	// In Transmission an empty list applies the operation to every file.
+	if len(indexes) < len(files) {
+		unwanted := make([]int, 0, len(files)-len(indexes))
+		for index, wanted := range selected {
+			if !wanted {
+				unwanted = append(unwanted, index)
+			}
+		}
+		args["files-unwanted"] = unwanted
+		args["priority-normal"] = unwanted
+	}
+	return args, nil
+}
+
+// IncompleteVideoPaths returns normalized video paths that are not fully downloaded.
+func (c *Client) IncompleteVideoPaths() (map[string]struct{}, error) {
+	return c.videoPathsMatching(func(file torrent.File) bool {
+		return file.BytesCompleted < file.Size
+	})
+}
+
+// PrewarmBlockedVideoPaths returns torrent videos that must not be converted in the background.
+func (c *Client) PrewarmBlockedVideoPaths() (map[string]struct{}, error) {
+	return c.videoPathsMatching(func(file torrent.File) bool {
+		return !file.Wanted || file.BytesCompleted < file.Size
+	})
+}
+
+func (c *Client) videoPathsMatching(matches func(torrent.File) bool) (map[string]struct{}, error) {
+	paths := make(map[string]struct{})
+	if !c.Enabled() {
+		return paths, nil
+	}
+
+	items, err := c.List()
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		for _, file := range item.Files {
+			if matches(file) {
+				paths[file.Path] = struct{}{}
+			}
+		}
+	}
+	return paths, nil
+}
+
+type payloadFile struct {
+	Name string `json:"name"`
+}
+
+func (c *Client) fetchFiles(id int) ([]payloadFile, error) {
+	resp, err := c.request("torrent-get", map[string]interface{}{
+		"ids":    []int{id},
+		"fields": []string{"files"},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var args struct {
+		Torrents []struct {
+			Files []payloadFile `json:"files"`
+		} `json:"torrents"`
+	}
+	if err := json.Unmarshal(resp.Arguments, &args); err != nil {
+		return nil, err
+	}
+	if len(args.Torrents) == 0 {
+		return nil, torrent.ErrTorrentNotFound
+	}
+	return args.Torrents[0].Files, nil
 }
 
 // SetSequentialDownload toggles sequential mode for a torrent.

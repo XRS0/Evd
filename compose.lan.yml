@@ -1,0 +1,67 @@
+# Linux home server overlay. Keep media and named volumes independent of old evd containers.
+name: evd-local
+services:
+  backend:
+    cpus: "1.5"
+    environment:
+      MP4_PREWARM: "false"
+    depends_on:
+      youtube-downloader:
+        condition: service_started
+  product:
+    environment:
+      PRODUCT_MEDIA_CACHE_BYTES: "10737418240"
+      PRODUCT_MEDIA_MIN_FREE_BYTES: "5368709120"
+  transmission:
+    ports: !reset []
+  frontend:
+    ports: !reset []
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${EVD_LAN_IP:?Set EVD_LAN_IP}:8445:8445"
+    volumes:
+      - ./deploy/ingress/lan.caddy:/etc/caddy/Caddyfile:ro
+      - ${EVD_TLS_DIR:?Set EVD_TLS_DIR}:/cert:ro
+    depends_on:
+      frontend:
+        condition: service_healthy
+    logging:
+      driver: local
+  youtube-router:
+    user: "${EVD_XRAY_USER:-1000:1000}"
+    image: alpine:3.23
+    entrypoint: ["/usr/local/bin/xray", "run", "-config", "/etc/xray.json"]
+    volumes:
+      - /usr/local/bin/xray:/usr/local/bin/xray:ro
+      - ${EVD_XRAY_CONFIG:?Set EVD_XRAY_CONFIG}:/etc/xray.json:ro
+    networks: [youtube_internal, youtube_egress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging:
+      driver: local
+  youtube-vpn:
+    profiles: [warp]
+  youtube-pot-provider:
+    depends_on: !override
+      youtube-router:
+        condition: service_started
+  youtube-downloader:
+    depends_on: !override
+      youtube-router:
+        condition: service_started
+      youtube-pot-provider:
+        condition: service_healthy
+    environment:
+      YOUTUBE_PROXY_URL: socks5h://youtube-router:${EVD_YOUTUBE_DEFAULT_PORT:-1081}
+      YOUTUBE_PROXY_PORTS: ${EVD_YOUTUBE_PORTS:-1081,1082,1083}
+      YOUTUBE_PROXY_STATE_FILE: /app/state/proxy.json
+    volumes:
+      - youtube_state:/app/state
+volumes:
+  youtube_state:
+networks:
+  youtube_egress:

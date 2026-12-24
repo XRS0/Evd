@@ -26,3 +26,9 @@ videos/
 # Editor/IDE
 .idea/
 .vscode/
+
+# Local accounts, generated catalog and standalone design prototype
+/backend/data/
+/backend/product/
+/edge-video-deck/
+/output/playwright/

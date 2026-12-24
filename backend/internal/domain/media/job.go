@@ -27,4 +27,5 @@ type JobStatus struct {
 	Segments   int
 	Error      string
 	Progress   int
+	Direct     bool
 }

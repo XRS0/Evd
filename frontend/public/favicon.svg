@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" fill="none">
+  <title>Edge Video Deck</title>
+  <rect width="64" height="64" rx="16" fill="#2855D5"/>
+  <path d="M14 14H50L45 23H23V27H43L38 36H23V41H50L45 50H14Z" fill="#FFFFFF"/>
+</svg>

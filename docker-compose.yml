@@ -7,19 +7,122 @@ services:
       - TRANSMISSION_URL=http://transmission:9091/transmission/rpc
       - TRANSMISSION_DOWNLOAD_DIR=/downloads
       - HLS_SEGMENT_SECONDS=20
+      - YOUTUBE_SERVICE_URL=http://youtube-downloader:8081
     volumes:
       - ${MEDIA_DIR:-./videos}:/app/videos
       - hls_data:/app/hls
       - mp4_data:/app/mp4
     depends_on:
-      - transmission
+      transmission:
+        condition: service_started
+      youtube-downloader:
+        condition: service_healthy
+    networks:
+      - default
+      - youtube_internal
+
+  product:
+    networks: [default, youtube_internal]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.product
+    ports:
+      - "8082:8082"
+    environment:
+      CORE_BACKEND_URL: http://backend:8080
+      TRANSMISSION_URL: http://transmission:9091/transmission/rpc
+      YOUTUBE_SERVICE_URL: http://youtube-downloader:8081
+      PRODUCT_ADDR: :8082
+      PRODUCT_DIR: /app/product
+      TRANSMISSION_DOWNLOAD_DIR: /downloads
+    volumes:
+      - ${MEDIA_DIR:-./videos}:/app/videos:ro
+      - ${MEDIA_DIR:-./videos}:/downloads:ro
+      - mp4_data:/app/mp4:ro
+      - product_data:/app/product
+    depends_on:
+      - backend
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:8082/healthz]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  companion:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.companion
+    cpus: "1.0"
+    mem_limit: 1g
+    environment:
+      CORE_BACKEND_URL: http://backend:8080
+      TRANSMISSION_URL: http://transmission:9091/transmission/rpc
+      TRANSMISSION_DOWNLOAD_DIR: /downloads
+      EVD_IMPORT_OWNER_ID: ${EVD_IMPORT_OWNER_ID:-}
+    volumes:
+      - ${MEDIA_DIR:-./videos}:/app/videos
+      - companion_data:/app/state
+    depends_on:
+      - backend
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:8083/healthz]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   frontend:
     build: ./frontend
     ports:
       - "3000:80"
     depends_on:
-      - backend
+      product:
+        condition: service_healthy
+
+  youtube-vpn:
+    build: ./youtube-vpn
+    environment:
+      WARP_PROXY_PORT: "40000"
+      WARP_LOCAL_PROXY_PORT: "40001"
+    volumes:
+      - youtube_warp_data:/var/lib/cloudflare-warp
+    networks:
+      - default
+      - youtube_internal
+
+  youtube-pot-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.0@sha256:ed86b6fdd5e430ddd7c8ce1adb55e1ab54db7c7dbc1bcbf3a82454a85b971164
+    command: [--host, 0.0.0.0]
+    init: true
+    networks:
+      - youtube_internal
+    depends_on:
+      youtube-vpn:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:4416/ping').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    # Upstream prints generated PO tokens; never persist provider stdout.
+    logging:
+      driver: "none"
+
+  youtube-downloader:
+    build: ./youtube-downloader
+    networks:
+      - youtube_internal
+    environment:
+      YOUTUBE_PROXY_URL: socks5h://youtube-vpn:40000
+      YOUTUBE_POT_PROVIDER_URL: http://youtube-pot-provider:4416
+      VIDEOS_DIR: /videos
+    volumes:
+      - ${MEDIA_DIR:-./videos}:/videos
+    depends_on:
+      youtube-vpn:
+        condition: service_healthy
+      youtube-pot-provider:
+        condition: service_healthy
 
   transmission:
     build: ./transmission
@@ -34,6 +137,13 @@ services:
       - ./transmission/settings.json:/config/settings.json
 
 volumes:
+  companion_data:
   hls_data:
   mp4_data:
   transmission_config:
+  youtube_warp_data:
+  product_data:
+
+networks:
+  youtube_internal:
+    internal: true
